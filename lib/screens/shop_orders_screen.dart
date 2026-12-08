@@ -7,6 +7,7 @@ import '../services/tenant_context_service.dart';
 import '../widgets/bottom_nav.dart';
 import '../widgets/top_toast.dart';
 import 'order_details_screen.dart';
+import 'shop_statement_screen.dart';
 
 class ShopOrdersScreen extends StatefulWidget {
   final String? shopId;
@@ -318,6 +319,31 @@ class _ShopOrdersScreenState extends State<ShopOrdersScreen> {
             children: [
               _buildSearchBar(),
               if (!_isStorageManager) _buildFilterBar(),
+              if (widget.shopId != null &&
+                  (_role == "admin" || _role == "accountant"))
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: Card(
+                    margin: EdgeInsets.zero,
+                    child: ListTile(
+                      leading: const Icon(Icons.receipt_long),
+                      title: const Text("Statement"),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => ShopStatementScreen(
+                              shopId: widget.shopId!,
+                              shopName: widget.shopName,
+                              tenantId: _tenantId!,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
               Expanded(
                 child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                   stream: _ordersQuery(fs, _tenantId!, uid).snapshots(),

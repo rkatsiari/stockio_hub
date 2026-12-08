@@ -980,6 +980,8 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
 
       batch.update(orderRef, {
         "isExported": false,
+        "wholesaleTotal": FieldValue.delete(),
+        "wholesaleTotalUpdatedAt": FieldValue.delete(),
         "undoExportedAt": FieldValue.serverTimestamp(),
         "exportedAt": FieldValue.delete(),
         "exportedFilePath": FieldValue.delete(),
@@ -1603,6 +1605,8 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
 
       batch.update(orderRef, {
         "isExported": true,
+        "wholesaleTotal": totalWholesale,
+        "wholesaleTotalUpdatedAt": FieldValue.serverTimestamp(),
         "exportedAt": FieldValue.serverTimestamp(),
         "isActive": false,
         "exportedFilePath": file.path,
