@@ -85,6 +85,7 @@ class _NewItemScreenState extends State<NewItemScreen> {
   final TextEditingController wholesaleCtrl = TextEditingController();
   final TextEditingController retailCtrl = TextEditingController();
   final TextEditingController qtyCtrl = TextEditingController();
+  final TextEditingController _packageCountCtrl = TextEditingController(text: '1');
 
   late final Map<String, TextEditingController> _sizeCtrls;
   final List<_ShoeSizeRow> _shoeRows = <_ShoeSizeRow>[];
@@ -95,6 +96,7 @@ class _NewItemScreenState extends State<NewItemScreen> {
   _NewItemType _itemType = _NewItemType.item;
   _TshirtSizeGroup _tshirtSizeGroup = _TshirtSizeGroup.adult;
 
+  bool _usePackaging = false;
   bool _saving = false;
   bool _closedAfterSave = false;
   bool _handledSignedOut = false;
@@ -140,6 +142,7 @@ class _NewItemScreenState extends State<NewItemScreen> {
     wholesaleCtrl.dispose();
     retailCtrl.dispose();
     qtyCtrl.dispose();
+    _packageCountCtrl.dispose();
 
     for (final c in _sizeCtrls.values) {
       c.dispose();
@@ -363,6 +366,9 @@ class _NewItemScreenState extends State<NewItemScreen> {
     return total;
   }
 
+  int get _enteredPackageCount =>
+      int.tryParse(_packageCountCtrl.text.trim()) ?? 0;
+
   double _parseDouble(TextEditingController c) {
     final raw = c.text.trim().replaceAll(',', '.');
     return double.tryParse(raw) ?? 0;
@@ -484,57 +490,80 @@ class _NewItemScreenState extends State<NewItemScreen> {
       return null;
     }
 
+    final packageCount = _usePackaging
+        ? int.tryParse(_packageCountCtrl.text.trim()) ?? 0
+        : 1;
+    if (_usePackaging && packageCount <= 0) {
+      _showErrorToast('Number of Boxes must be greater than 0.');
+      return null;
+    }
+
     int initialStock = 0;
     Map<String, int>? sizeStock;
     Map<String, int>? sizeDelta;
     String? sizeGroup;
+    Map<String, dynamic>? packaging;
 
     if (_itemType == _NewItemType.item) {
-      final q = int.tryParse(qtyCtrl.text.trim()) ?? 0;
-      if (q <= 0) {
-        _showErrorToast('Quantity must be greater than 0.');
+      final unitsPerBox = int.tryParse(qtyCtrl.text.trim()) ?? 0;
+      if (unitsPerBox <= 0) {
+        _showErrorToast(_usePackaging
+            ? 'Units per Box must be greater than 0.'
+            : 'Quantity must be greater than 0.');
         return null;
       }
-      initialStock = q;
+
+      initialStock = unitsPerBox * packageCount;
+      if (_usePackaging) {
+        packaging = {
+          'name': 'Box',
+          'unitsPerPackage': unitsPerBox,
+          'initialPackageCount': packageCount,
+        };
+      }
     } else if (_itemType == _NewItemType.tshirt) {
-      final parsed = <String, int>{};
+      final composition = <String, int>{};
       bool anyPositive = false;
       bool anyInvalid = false;
 
-      for (final s in _activeTshirtSizes) {
-        final raw = _sizeCtrls[s]!.text.trim();
-        final n = raw.isEmpty ? 0 : (int.tryParse(raw) ?? -1);
-
-        if (n < 0) {
-          anyInvalid = true;
-        }
-
-        final safeValue = n < 0 ? 0 : n;
-        parsed[s] = safeValue;
-
-        if (safeValue > 0) {
-          anyPositive = true;
-        }
+      for (final size in _activeTshirtSizes) {
+        final raw = _sizeCtrls[size]!.text.trim();
+        final value = raw.isEmpty ? 0 : (int.tryParse(raw) ?? -1);
+        if (value < 0) anyInvalid = true;
+        final safeValue = value < 0 ? 0 : value;
+        composition[size] = safeValue;
+        if (safeValue > 0) anyPositive = true;
       }
 
       if (anyInvalid) {
         _showErrorToast('Size quantities must be valid whole numbers.');
         return null;
       }
-
       if (!anyPositive) {
-        _showErrorToast('Enter at least one size quantity greater than 0.');
+        _showErrorToast(_usePackaging
+            ? 'Enter at least one size quantity per Box.'
+            : 'Enter at least one size quantity greater than 0.');
         return null;
       }
 
       sizeGroup = _tshirtSizeGroup == _TshirtSizeGroup.adult ? 'adult' : 'kids';
-      sizeStock = parsed;
-      initialStock = parsed.values.fold<int>(0, (a, b) => a + b);
-      sizeDelta = {
-        for (final s in _activeTshirtSizes) s: parsed[s] ?? 0,
+      sizeStock = {
+        for (final entry in composition.entries)
+          entry.key: entry.value * packageCount,
       };
+      initialStock = sizeStock.values.fold<int>(0, (a, b) => a + b);
+      sizeDelta = Map<String, int>.from(sizeStock);
+
+      if (_usePackaging) {
+        packaging = {
+          'name': 'Box',
+          'unitsPerPackage': composition.values.fold<int>(0, (a, b) => a + b),
+          'initialPackageCount': packageCount,
+          'sizeComposition': composition,
+        };
+      }
     } else {
-      final parsed = <String, int>{};
+      final composition = <String, int>{};
       bool anyPositive = false;
       bool anyInvalid = false;
       bool anyMissingSize = false;
@@ -546,56 +575,57 @@ class _NewItemScreenState extends State<NewItemScreen> {
         final rawQty = row.qtyCtrl.text.trim();
         final qty = rawQty.isEmpty ? 0 : (int.tryParse(rawQty) ?? -1);
 
-        if (size.isEmpty && qty <= 0) {
-          continue;
-        }
-
+        if (size.isEmpty && qty <= 0) continue;
         if (size.isEmpty && qty > 0) {
           anyMissingSize = true;
           continue;
         }
-
         if (qty < 0) {
           anyInvalid = true;
           continue;
         }
 
         final normalizedSize = size.toLowerCase();
-        if (seenSizes.contains(normalizedSize)) {
-          anyDuplicateSize = true;
-        }
+        if (seenSizes.contains(normalizedSize)) anyDuplicateSize = true;
         seenSizes.add(normalizedSize);
-
-        parsed[size] = qty;
-
-        if (qty > 0) {
-          anyPositive = true;
-        }
+        composition[size] = qty;
+        if (qty > 0) anyPositive = true;
       }
 
       if (anyMissingSize) {
         _showErrorToast('Enter a size for every shoe quantity.');
         return null;
       }
-
       if (anyInvalid) {
         _showErrorToast('Shoe quantities must be valid whole numbers.');
         return null;
       }
-
       if (anyDuplicateSize) {
         _showErrorToast('Each shoe size can only be added once.');
         return null;
       }
-
       if (!anyPositive) {
-        _showErrorToast('Enter at least one shoe size quantity greater than 0.');
+        _showErrorToast(_usePackaging
+            ? 'Enter at least one shoe size quantity per Box.'
+            : 'Enter at least one shoe size quantity greater than 0.');
         return null;
       }
 
-      sizeStock = parsed;
-      initialStock = parsed.values.fold<int>(0, (a, b) => a + b);
-      sizeDelta = Map<String, int>.from(parsed);
+      sizeStock = {
+        for (final entry in composition.entries)
+          entry.key: entry.value * packageCount,
+      };
+      initialStock = sizeStock.values.fold<int>(0, (a, b) => a + b);
+      sizeDelta = Map<String, int>.from(sizeStock);
+
+      if (_usePackaging) {
+        packaging = {
+          'name': 'Box',
+          'unitsPerPackage': composition.values.fold<int>(0, (a, b) => a + b),
+          'initialPackageCount': packageCount,
+          'sizeComposition': composition,
+        };
+      }
     }
 
     return _CreateItemData(
@@ -611,6 +641,7 @@ class _NewItemScreenState extends State<NewItemScreen> {
       itemType: _itemType.name,
       isTshirt: _itemType == _NewItemType.tshirt,
       sizeGroup: sizeGroup,
+      packaging: packaging,
     );
   }
 
@@ -670,6 +701,7 @@ class _NewItemScreenState extends State<NewItemScreen> {
         'stockQuantity': prepared.initialStock,
         'hasPendingImageUpload': true,
         if (prepared.sizeStock != null) 'sizeStock': prepared.sizeStock,
+        if (prepared.packaging != null) 'packaging': prepared.packaging,
       };
 
       final batch = fs.batch();
@@ -780,10 +812,10 @@ class _NewItemScreenState extends State<NewItemScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 10),
-        const Align(
+        Align(
           alignment: Alignment.centerLeft,
           child: Text(
-            'Size Quantities',
+            _usePackaging ? 'Size Composition per Box' : 'Size Quantities',
             style: TextStyle(fontWeight: FontWeight.bold),
           ),
         ),
@@ -857,7 +889,9 @@ class _NewItemScreenState extends State<NewItemScreen> {
         Align(
           alignment: Alignment.centerLeft,
           child: Text(
-            'Total: ${_totalTshirtSizeQty()}',
+            _usePackaging
+                ? 'Units per Box: ${_totalTshirtSizeQty()}  •  Total stock: ${_totalTshirtSizeQty() * _enteredPackageCount}'
+                : 'Total: ${_totalTshirtSizeQty()}',
             style: TextStyle(color: Colors.grey.shade700),
           ),
         ),
@@ -901,13 +935,13 @@ class _NewItemScreenState extends State<NewItemScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 10),
-        const Text(
-          'Shoe Sizes',
+        Text(
+          _usePackaging ? 'Shoe Size Composition per Box' : 'Shoe Sizes',
           style: TextStyle(fontWeight: FontWeight.bold),
         ),
         const SizedBox(height: 8),
         Row(
-          children: const [
+          children: [
             Expanded(
               flex: 2,
               child: Text(
@@ -919,7 +953,7 @@ class _NewItemScreenState extends State<NewItemScreen> {
             Expanded(
               flex: 2,
               child: Text(
-                'Qty',
+                _usePackaging ? 'Units / Box' : 'Qty',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
@@ -1007,7 +1041,9 @@ class _NewItemScreenState extends State<NewItemScreen> {
         Align(
           alignment: Alignment.centerLeft,
           child: Text(
-            'Total: ${_totalShoeQty()}',
+            _usePackaging
+                ? 'Units per Box: ${_totalShoeQty()}  •  Total stock: ${_totalShoeQty() * _enteredPackageCount}'
+                : 'Total: ${_totalShoeQty()}',
             style: TextStyle(color: Colors.grey.shade700),
           ),
         ),
@@ -1085,14 +1121,73 @@ class _NewItemScreenState extends State<NewItemScreen> {
     );
   }
 
+  Widget _packagingSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          title: const Text(
+            'Use Boxes',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          subtitle: const Text('Optional packaging for this product'),
+          value: _usePackaging,
+          onChanged: (value) {
+            setState(() {
+              _usePackaging = value;
+              if (_packageCountCtrl.text.trim().isEmpty) {
+                _packageCountCtrl.text = '1';
+              }
+            });
+          },
+        ),
+        if (_usePackaging) ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: _packageCountCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Number of Boxes',
+            ),
+            onChanged: (_) {
+              if (mounted) setState(() {});
+            },
+          ),
+          const SizedBox(height: 12),
+        ],
+      ],
+    );
+  }
+
   Widget _stockInputSection(String tenantId) {
     if (_itemType == _NewItemType.item) {
-      return TextField(
-        controller: qtyCtrl,
-        keyboardType: TextInputType.number,
-        textInputAction: TextInputAction.done,
-        decoration: const InputDecoration(labelText: 'Quantity'),
-        onSubmitted: (_) => createItem(tenantId),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: qtyCtrl,
+            keyboardType: TextInputType.number,
+            textInputAction: TextInputAction.done,
+            decoration: InputDecoration(
+              labelText: _usePackaging ? 'Units per Box' : 'Quantity',
+            ),
+            onChanged: (_) {
+              if (mounted) setState(() {});
+            },
+            onSubmitted: (_) => createItem(tenantId),
+          ),
+          if (_usePackaging) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Total stock: ${(int.tryParse(qtyCtrl.text.trim()) ?? 0) * _enteredPackageCount}',
+                style: TextStyle(color: Colors.grey.shade700),
+              ),
+            ),
+          ],
+        ],
       );
     }
 
@@ -1215,6 +1310,7 @@ class _NewItemScreenState extends State<NewItemScreen> {
                 ),
                 const SizedBox(height: 10),
                 _itemTypeSelector(),
+                _packagingSection(),
                 _stockInputSection(tenantId),
                 const SizedBox(height: 25),
                 ElevatedButton(
@@ -1365,6 +1461,7 @@ class _CreateItemData {
   final String itemType;
   final bool isTshirt;
   final String? sizeGroup;
+  final Map<String, dynamic>? packaging;
 
   const _CreateItemData({
     required this.code,
@@ -1379,5 +1476,6 @@ class _CreateItemData {
     required this.itemType,
     required this.isTshirt,
     required this.sizeGroup,
+    required this.packaging,
   });
 }

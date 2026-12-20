@@ -225,6 +225,20 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
     return double.tryParse(v?.toString() ?? "") ?? 0;
   }
 
+  String _pluralPackageName(String name, int count) {
+    final trimmed = name.trim();
+    if (count == 1) return trimmed;
+    final lower = trimmed.toLowerCase();
+    if (lower.endsWith("x") ||
+        lower.endsWith("ch") ||
+        lower.endsWith("sh") ||
+        lower.endsWith("s") ||
+        lower.endsWith("z")) {
+      return "${trimmed}es";
+    }
+    return "${trimmed}s";
+  }
+
   //toast helpers
   void _toastSuccess(String msg) {
     if (!mounted) return;
@@ -565,6 +579,23 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
             final String sizeGroup = _normalisedSizeGroupFromData(data);
             final int stock = _numToInt(data["stockQuantity"]);
 
+            // Packaging can be used by normal items, T-shirts and shoes.
+            // Read it for every item type so the details screen matches
+            // the packaging setup saved by NewItemScreen.
+            final Map<String, dynamic> packaging =
+            data["packaging"] is Map
+                ? (data["packaging"] as Map).cast<String, dynamic>()
+                : <String, dynamic>{};
+            final String rawPackageName =
+            (packaging["name"] ?? "Package").toString().trim();
+            final String packageName =
+            rawPackageName.isEmpty ? "Package" : rawPackageName;
+            final int unitsPerPackage =
+            _numToInt(packaging["unitsPerPackage"]);
+            final bool hasPackaging = unitsPerPackage > 0;
+            final int availablePackages =
+            hasPackaging ? stock ~/ unitsPerPackage : 0;
+
             final Map<String, dynamic> sizeStockRaw =
                 (data["sizeStock"] as Map?)?.cast<String, dynamic>() ??
                     <String, dynamic>{};
@@ -579,6 +610,14 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
             final Map<String, int> sizeStock = {
               for (final s in displaySizes) s: _numToInt(sizeStockRaw[s]),
             };
+            final Map<String, int> savedSizeComposition =
+                (packaging["sizeComposition"] as Map?)?.map(
+                      (key, value) => MapEntry(
+                    key.toString(),
+                    _numToInt(value),
+                  ),
+                ) ??
+                    <String, int>{};
 
             if (imageUrl.isNotEmpty) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -599,8 +638,12 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
               sizeGroup: sizeGroup,
               showSizeStock: showSizeStock,
               stock: stock,
+              packageName: hasPackaging ? packageName : null,
+              unitsPerPackage: hasPackaging ? unitsPerPackage : 0,
+              availablePackages: availablePackages,
               sizeStock: sizeStock,
               displaySizes: displaySizes,
+              savedSizeComposition: savedSizeComposition,
               retailStream: retailRef.snapshots(includeMetadataChanges: true),
               wholesaleStream:
               wholesaleRef.snapshots(includeMetadataChanges: true),
@@ -777,8 +820,12 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
     required String sizeGroup,
     required bool showSizeStock,
     required int stock,
+    required String? packageName,
+    required int unitsPerPackage,
+    required int availablePackages,
     required Map<String, int> sizeStock,
     required List<String> displaySizes,
+    required Map<String, int> savedSizeComposition,
     required Stream<DocumentSnapshot<Map<String, dynamic>>>? retailStream,
     required Stream<DocumentSnapshot<Map<String, dynamic>>>? wholesaleStream,
     required Stream<DocumentSnapshot<Map<String, dynamic>>>? costStream,
@@ -835,16 +882,27 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 25),
             child: Column(
               children: [
-                if (!showSizeStock)
-                  _infoRow("Stock Quantity", stock.toString())
-                else ...[
+                if (packageName != null && unitsPerPackage > 0) ...[
+                  _infoRow(
+                    "Available Packages",
+                    "$availablePackages ${_pluralPackageName(packageName, availablePackages)}",
+                  ),
+                  _infoRow(
+                    "Per $packageName",
+                    "$unitsPerPackage units",
+                  ),
+                ],
+                if (showSizeStock) ...[
                   const SizedBox(height: 10),
                   _sizeStockTableReadOnly(
                     sizeStock,
                     sizes: displaySizes,
+                    savedSizeComposition: savedSizeComposition,
                   ),
                   const SizedBox(height: 10),
-                  _infoRow("Total Stock", stock.toString()),
+                  _infoRow("Stock Quantity", stock.toString()),
+                ] else ...[
+                  _infoRow("Stock Quantity", stock.toString()),
                 ],
                 //price rows
                 if (_canSeeRetail(role))
@@ -980,10 +1038,22 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
       sizeStockRaw: sizeStockRaw,
     );
 
+    final packaging = (data["packaging"] as Map?)?.cast<String, dynamic>() ??
+        <String, dynamic>{};
+    final packageNameRaw = (packaging["name"] ?? "Box").toString().trim();
+
     return _AddStockDialogData(
       itemType: itemType,
       sizeGroup: sizeGroup,
       displaySizes: displaySizes,
+      packageName: packageNameRaw.isEmpty ? "Box" : packageNameRaw,
+      unitsPerPackage: _numToInt(packaging["unitsPerPackage"]),
+      sizeComposition: (packaging["sizeComposition"] as Map?)
+          ?.map((key, value) => MapEntry(
+        key.toString(),
+        _numToInt(value),
+      )) ??
+          <String, int>{},
     );
   }
 
@@ -1010,19 +1080,43 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
           content: SingleChildScrollView(
             child: Column(
               children: [
-                if (!_usesSizeStock(draft.itemType))
+                if (draft.hasPackaging) ...[
+                  TextField(
+                    controller: addCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      labelText:
+                      "${_pluralPackageName(draft.packageName, 2)} to add",
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      _usesSizeStock(draft.itemType)
+                          ? "1 ${draft.packageName} = ${draft.unitsPerPackage} units in the saved size composition"
+                          : "1 ${draft.packageName} = ${draft.unitsPerPackage} units",
+                      style: TextStyle(
+                        color: Colors.grey.shade700,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ] else if (!_usesSizeStock(draft.itemType)) ...[
                   TextField(
                     controller: addCtrl,
                     keyboardType: TextInputType.number,
                     decoration: const InputDecoration(
                       labelText: "Quantity to add",
                     ),
-                  )
-                else
+                  ),
+                ] else ...[
                   _sizeAddTableEditor(
                     sizeAddCtrls,
                     sizes: draft.displaySizes,
+                    title: "Add per size",
                   ),
+                ],
                 const SizedBox(height: 10),
                 TextField(
                   controller: noteCtrl,
@@ -1090,16 +1184,28 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
         });
       }
 
+      final packaging =
+          (p["packaging"] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{};
+      final unitsPerPackage = _numToInt(packaging["unitsPerPackage"]);
+      final hasPackaging = unitsPerPackage > 0;
+
       int deltaTotal = 0;
+      int packageDelta = 0;
       Map<String, int>? sizeDelta;
 
       if (!_usesSizeStock(itemType)) {
-        final addQty = int.tryParse(addCtrl.text.trim()) ?? 0;
-        if (addQty <= 0) {
-          _toastInfo("Enter a quantity greater than 0.");
+        final enteredQty = int.tryParse(addCtrl.text.trim()) ?? 0;
+        if (enteredQty <= 0) {
+          _toastInfo(
+            hasPackaging
+                ? "Enter a number of ${_pluralPackageName(draft.packageName, 2).toLowerCase()} greater than 0."
+                : "Enter a quantity greater than 0.",
+          );
           return;
         }
 
+        packageDelta = hasPackaging ? enteredQty : 0;
+        final addQty = hasPackaging ? enteredQty * unitsPerPackage : enteredQty;
         deltaTotal = addQty;
         final newStock = currentStock + addQty;
 
@@ -1128,14 +1234,42 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
           for (final s in displaySizes) s: _numToInt(raw[s]),
         };
 
-        final Map<String, int> addMap = {
-          for (final s in displaySizes)
-            s: int.tryParse(sizeAddCtrls[s]?.text.trim() ?? "0") ?? 0,
-        };
+        Map<String, int> addMap;
+        if (hasPackaging) {
+          final boxesToAdd = int.tryParse(addCtrl.text.trim()) ?? 0;
+          if (boxesToAdd <= 0) {
+            _toastInfo(
+              "Enter a number of ${_pluralPackageName(draft.packageName, 2).toLowerCase()} greater than 0.",
+            );
+            return;
+          }
+
+          if (draft.sizeComposition.isEmpty) {
+            _toastError(
+              "This item's box size composition is missing. Edit the item packaging before adding stock.",
+            );
+            return;
+          }
+
+          packageDelta = boxesToAdd;
+          addMap = {
+            for (final entry in draft.sizeComposition.entries)
+              entry.key: entry.value * boxesToAdd,
+          };
+        } else {
+          addMap = {
+            for (final size in displaySizes)
+              size: int.tryParse(sizeAddCtrls[size]?.text.trim() ?? "0") ?? 0,
+          };
+        }
 
         deltaTotal = addMap.values.fold<int>(0, (a, b) => a + b);
         if (deltaTotal <= 0) {
-          _toastInfo("Enter at least one size quantity greater than 0.");
+          _toastInfo(
+            hasPackaging
+                ? "The saved box composition contains no units."
+                : "Enter at least one size quantity greater than 0.",
+          );
           return;
         }
 
@@ -1175,6 +1309,11 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
       batch.set(movesCol.doc(), {
         "type": "add",
         "delta": deltaTotal,
+        if (packageDelta > 0) ...{
+          "packageDelta": packageDelta,
+          "packageName": draft.packageName,
+          "unitsPerPackage": unitsPerPackage,
+        },
         if (sizeDelta != null) "sizeDelta": sizeDelta,
         "note": noteCtrl.text.trim(),
         "at": FieldValue.serverTimestamp(),
@@ -1711,6 +1850,7 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
   Widget _sizeStockTableReadOnly(
       Map<String, int> sizeStock, {
         required List<String> sizes,
+        required Map<String, int> savedSizeComposition,
       }) {
     const double gap = 12;
     final visibleSizes = sizes.where((s) => s.trim().isNotEmpty).toList();
@@ -1731,15 +1871,35 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
           ),
           child: Column(
             children: [
-              Text(
-                s,
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12,
-                ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      s,
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  if (savedSizeComposition.containsKey(s) &&
+                      (savedSizeComposition[s] ?? 0) > 0) ...[
+                    const SizedBox(width: 3),
+                    Text(
+                      "${savedSizeComposition[s]}",
+                      style: const TextStyle(
+                        color: Color(0xFF173B67),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ],
               ),
               const SizedBox(height: 6),
               Text(
@@ -1802,11 +1962,12 @@ class ItemDetailsScreenState extends State<ItemDetailsScreen> {
   Widget _sizeAddTableEditor(
       Map<String, TextEditingController> ctrls, {
         required List<String> sizes,
+        String title = "Add per size",
       }) {
     return _sizeQuantityEditor(
       ctrls,
       sizes: sizes,
-      title: "Add per size",
+      title: title,
     );
   }
 
@@ -1984,11 +2145,19 @@ class _AddStockDialogData {
   final String itemType;
   final String sizeGroup;
   final List<String> displaySizes;
+  final String packageName;
+  final int unitsPerPackage;
+  final Map<String, int> sizeComposition;
+
+  bool get hasPackaging => unitsPerPackage > 0;
 
   const _AddStockDialogData({
     required this.itemType,
     required this.sizeGroup,
     required this.displaySizes,
+    required this.packageName,
+    required this.unitsPerPackage,
+    required this.sizeComposition,
   });
 }
 

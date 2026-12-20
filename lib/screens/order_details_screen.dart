@@ -565,6 +565,9 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
         "code": (data["code"] ?? "").toString(),
         "size": (data["size"] ?? "").toString(),
         "qty": (data["qty"] ?? 0),
+        "packageCount": data["packageCount"],
+        "unitsPerPackage": data["unitsPerPackage"],
+        "packageName": data["packageName"],
         "wholesalePrice":
         data["wholesalePrice"] ?? data["wholesale"] ?? data["priceWholesale"],
         "folderPathNames": (data["folderPathNames"] ?? []),
@@ -596,6 +599,9 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
         "code": (data["code"] ?? "").toString(),
         "size": (data["size"] ?? "").toString(),
         "qty": (data["qty"] ?? 0),
+        "packageCount": data["packageCount"],
+        "unitsPerPackage": data["unitsPerPackage"],
+        "packageName": data["packageName"],
         "wholesalePrice": data["wholesalePrice"],
         "folderPathNames": (data["folderPathNames"] ?? []),
       });
@@ -1681,12 +1687,32 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
       }
 
       final orderItemSnap = await _tryGetDocServerThenCache(orderItemRef);
+      final orderItemData = orderItemSnap?.data() ?? <String, dynamic>{};
       final existingQty = (orderItemSnap?.exists ?? false)
-          ? _toInt((orderItemSnap!.data() ?? <String, dynamic>{})["qty"] ?? 0)
+          ? _toInt(orderItemData["qty"] ?? 0)
           : currentQty;
+
+      // A boxed line stores qty in individual units and packageCount in boxes.
+      // Keep both fields in step when +/- is pressed.
+      final unitsPerPackage = _toInt(orderItemData["unitsPerPackage"] ?? 0);
+      final isBoxed = unitsPerPackage > 0 && size.trim().isEmpty;
+      final boxStep = isBoxed ? unitsPerPackage : 1;
+      if (isBoxed && delta.abs() != boxStep) {
+        throw Exception("Box quantity changed. Please refresh the order.");
+      }
 
       final newQty = existingQty + delta;
       if (newQty < 0) throw Exception("Quantity can't be negative.");
+
+      final existingPackageCount = _toInt(orderItemData["packageCount"] ??
+          (isBoxed ? existingQty ~/ unitsPerPackage : 0));
+      final newPackageCount = isBoxed
+          ? existingPackageCount + (delta ~/ unitsPerPackage)
+          : existingPackageCount;
+
+      if (isBoxed && newPackageCount < 0) {
+        throw Exception("Box quantity can't be negative.");
+      }
 
       if (delta > 0) {
         final productSnap =
@@ -1696,18 +1722,35 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
         }
 
         final prodData = productSnap.data() ?? <String, dynamic>{};
-        final availableStock =
-        _getStockForItem(productData: prodData, size: size);
+        int availableStock = _getStockForItem(productData: prodData, size: size);
+
+        if (isBoxed) {
+          // Prefer the current-year stock record when available.
+          final year = _toInt(orderItemData["year"] ?? DateTime.now().year);
+          final stockYearSnap = await _tryGetDocServerThenCache(
+            _productsCol(tenantId)
+                .doc(productId)
+                .collection("stock_years")
+                .doc(year.toString()),
+          );
+          final stockYearData = stockYearSnap?.data();
+          if (stockYearData != null && stockYearData["currentStock"] != null) {
+            availableStock = _toInt(stockYearData["currentStock"]);
+          }
+        }
 
         if (newQty > availableStock) {
-          throw Exception("Not enough stock. Available: $availableStock");
+          throw Exception("Not enough stock. Available: $availableStock units.");
         }
       }
 
       if (newQty == 0) {
         await orderItemRef.delete();
       } else {
-        await orderItemRef.set({"qty": newQty}, SetOptions(merge: true));
+        await orderItemRef.set({
+          "qty": newQty,
+          if (isBoxed) "packageCount": newPackageCount,
+        }, SetOptions(merge: true));
       }
     } catch (e) {
       if (e is _SilentReturnException) return;
@@ -1895,9 +1938,11 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     required String productId,
     required String size,
     required int currentQty,
+    required int unitsPerPackage,
     required bool canEdit,
   }) {
     final cleanSize = size.trim();
+    final quantityStep = unitsPerPackage > 0 ? unitsPerPackage : 1;
 
     if (!canEdit) {
       return Center(
@@ -1917,12 +1962,13 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
       mainAxisSize: MainAxisSize.min,
       children: [
         SizedBox(
-          width: 24,
+          width: 20,
           height: 24,
           child: IconButton(
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 24, height: 24),
-            iconSize: 16,
+            constraints: const BoxConstraints.tightFor(width: 20, height: 24),
+            visualDensity: VisualDensity.compact,
+            iconSize: 15,
             icon: const Icon(Icons.remove_circle_outline),
             onPressed: minusDisabled
                 ? null
@@ -1934,36 +1980,44 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
               productId: productId,
               size: size,
               currentQty: currentQty,
-              delta: -1,
+              delta: -quantityStep,
             ),
           ),
         ),
-        const SizedBox(width: 6),
+        const SizedBox(width: 3),
         if (cleanSize.isNotEmpty) ...[
-          Text(
-            cleanSize,
-            style: const TextStyle(fontSize: 14),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+          SizedBox(
+            width: 27,
+            child: Text(
+              cleanSize,
+              style: const TextStyle(fontSize: 12),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 3),
         ],
         SizedBox(
-          width: 18,
+          width: 36,
           child: Text(
             currentQty.toString(),
             textAlign: TextAlign.center,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.visible,
             style: const TextStyle(fontSize: 14),
           ),
         ),
-        const SizedBox(width: 6),
+        const SizedBox(width: 3),
         SizedBox(
-          width: 24,
+          width: 20,
           height: 24,
           child: IconButton(
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 24, height: 24),
-            iconSize: 16,
+            constraints: const BoxConstraints.tightFor(width: 20, height: 24),
+            visualDensity: VisualDensity.compact,
+            iconSize: 15,
             icon: const Icon(Icons.add_circle_outline),
             onPressed: () => _changeQty(
               tenantId: tenantId,
@@ -1973,7 +2027,7 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
               productId: productId,
               size: size,
               currentQty: currentQty,
-              delta: 1,
+              delta: quantityStep,
             ),
           ),
         ),
@@ -2123,6 +2177,7 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     final orderItemId = (row["orderItemId"] ?? "").toString();
     final productId = (row["productId"] ?? "").toString();
     final currentQty = _toInt(row["qty"] ?? 0);
+    final unitsPerPackage = _toInt(row["unitsPerPackage"] ?? 0);
     final size = _inferSizeIfMissing(orderItemId: orderItemId, itemData: row);
     final showFolder = row["showFolder"] == true;
     final showCode = row["showCode"] == true;
@@ -2205,6 +2260,7 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
                 productId: productId,
                 size: size,
                 currentQty: currentQty,
+                unitsPerPackage: unitsPerPackage,
                 canEdit: canEdit,
               ),
             ),

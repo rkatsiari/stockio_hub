@@ -1454,12 +1454,35 @@ class _ItemsContentState extends State<_ItemsContent> {
     return null;
   }
 
+  int? _getAvailableSizeStockNonTx({
+    required Map<String, dynamic>? productData,
+    required Map<String, dynamic>? yearData,
+    required String size,
+  }) {
+    if (productData == null) return null;
+
+    final currentSizeStock =
+        (yearData?["currentSizeStock"] as Map?)?.cast<String, dynamic>() ?? {};
+    if (currentSizeStock.containsKey(size)) {
+      return _numToInt(currentSizeStock[size]);
+    }
+
+    final savedSizeStock =
+        (productData["sizeStock"] as Map?)?.cast<String, dynamic>() ?? {};
+    if (savedSizeStock.containsKey(size)) {
+      return _numToInt(savedSizeStock[size]);
+    }
+
+    return 0;
+  }
+
   Future<bool> _addItemToActiveOrder({
     required String productId,
     required String code,
     required int quantity,
     required String itemType,
     required bool isTshirt,
+    required Map<String, dynamic> itemData,
     String? size,
   }) async {
     if (quantity <= 0 || _isSignedOut() || _handledSignedOut) return false;
@@ -1469,14 +1492,12 @@ class _ItemsContentState extends State<_ItemsContent> {
         ? (isTshirt ? "tshirt" : "item")
         : itemType.trim().toLowerCase();
 
-    final usesSizeStock =
+    // T-shirts and shoes use per-size stock unless they are added as a
+    // complete pre-defined box. This value is local to this order operation.
+    final bool usesSizeStock =
         normalizedItemType == "tshirt" || normalizedItemType == "shoes";
 
     final chosenSize = (size ?? "").trim();
-    if (usesSizeStock && chosenSize.isEmpty) {
-      await _showPopMessage("Cannot add item", "Select a size first.");
-      return false;
-    }
 
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return false;
@@ -1499,7 +1520,38 @@ class _ItemsContentState extends State<_ItemsContent> {
 
       final productData =
       productSnap?.exists == true ? productSnap!.data() : null;
+      final effectiveProductData = productData ?? itemData;
       final yearData = yearSnap?.exists == true ? yearSnap!.data() : null;
+
+      final packaging =
+          (effectiveProductData["packaging"] as Map?)?.cast<String, dynamic>() ??
+              <String, dynamic>{};
+      final unitsPerPackage = _numToInt(packaging["unitsPerPackage"]);
+      final hasBoxPackaging = unitsPerPackage > 0;
+      final sizeComposition =
+          (packaging["sizeComposition"] as Map?)?.cast<String, dynamic>() ??
+              <String, dynamic>{};
+      final packageSizeComposition = <String, int>{
+        for (final entry in sizeComposition.entries)
+          entry.key.toString(): _numToInt(entry.value),
+      }..removeWhere((key, value) => key.trim().isEmpty || value <= 0);
+
+      if (usesSizeStock && !hasBoxPackaging && chosenSize.isEmpty) {
+        await _showPopMessage("Cannot add item", "Select a size first.");
+        return false;
+      }
+      if (hasBoxPackaging &&
+          usesSizeStock &&
+          packageSizeComposition.isEmpty) {
+        await _showPopMessage(
+          "Cannot add item",
+          "This boxed item has no valid size composition. Please check its packaging details.",
+        );
+        return false;
+      }
+
+      final int quantityToAdd =
+      hasBoxPackaging ? quantity * unitsPerPackage : quantity;
 
       final activeQuery = _ordersCol()
           .where("userId", isEqualTo: uid)
@@ -1526,38 +1578,66 @@ class _ItemsContentState extends State<_ItemsContent> {
         creatingOrder = true;
       }
 
+      // Boxed products are one order line per product, regardless of item type.
+      // Non-boxed T-shirts and shoes continue to have one line per selected size.
       final String orderLineId =
-      usesSizeStock ? "${productId}__$chosenSize" : productId;
+      usesSizeStock && !hasBoxPackaging
+          ? "${productId}__$chosenSize"
+          : productId;
       final orderItemRef = orderRef.collection("items").doc(orderLineId);
 
       final orderItemSnap = await _tryGetDocCacheThenServer(orderItemRef);
-      final int alreadyInOrder = (orderItemSnap?.exists ?? false)
-          ? _numToInt((orderItemSnap!.data() ?? <String, dynamic>{})[
-      "qty"])
+      final existingOrderData = orderItemSnap?.data() ?? <String, dynamic>{};
+      final int alreadyInOrder = orderItemSnap?.exists == true
+          ? _numToInt(existingOrderData["qty"])
           : 0;
 
-      final int newTotal = alreadyInOrder + quantity;
+      if (hasBoxPackaging && usesSizeStock) {
+        final existingPackageCount = _numToInt(
+          existingOrderData["packageCount"],
+        );
+        final alreadyBoxes = existingPackageCount > 0
+            ? existingPackageCount
+            : (unitsPerPackage > 0
+            ? alreadyInOrder ~/ unitsPerPackage
+            : 0);
 
-      final available = _getAvailableStockNonTx(
-        productData: productData,
-        yearData: yearData,
-        usesSizeStock: usesSizeStock,
-        chosenSize: chosenSize,
-      );
+        for (final entry in packageSizeComposition.entries) {
+          final availableForSize = _getAvailableSizeStockNonTx(
+            productData: effectiveProductData,
+            yearData: yearData,
+            size: entry.key,
+          );
+          if (availableForSize == null) continue;
 
-      if (available != null && newTotal > available) {
-        if (!usesSizeStock) {
-          await _showPopMessage(
-            "Cannot add item",
-            "Not enough stock. Available: $available, already in order: $alreadyInOrder, trying to add: $quantity.",
-          );
-        } else {
-          await _showPopMessage(
-            "Cannot add item",
-            "Not enough stock for size $chosenSize. Available: $available, already in order: $alreadyInOrder, trying to add: $quantity.",
-          );
+          final alreadyReservedForSize = alreadyBoxes * entry.value;
+          final tryingForSize = quantity * entry.value;
+          if (alreadyReservedForSize + tryingForSize > availableForSize) {
+            await _showPopMessage(
+              "Cannot add item",
+              "Not enough stock for size ${entry.key}. Available: $availableForSize, already in order: $alreadyReservedForSize, trying to add: $tryingForSize.",
+            );
+            return false;
+          }
         }
-        return false;
+      } else {
+        final int newTotal = alreadyInOrder + quantityToAdd;
+        final available = _getAvailableStockNonTx(
+          productData: effectiveProductData,
+          yearData: yearData,
+          usesSizeStock: usesSizeStock,
+          chosenSize: chosenSize,
+        );
+
+        if (available != null && newTotal > available) {
+          await _showPopMessage(
+            "Cannot add item",
+            usesSizeStock
+                ? "Not enough stock for size $chosenSize. Available: $available, already in order: $alreadyInOrder, trying to add: $quantityToAdd."
+                : "Not enough stock. Available: $available, already in order: $alreadyInOrder, trying to add: $quantityToAdd.",
+          );
+          return false;
+        }
       }
 
       final batch = fs.batch();
@@ -1588,13 +1668,20 @@ class _ItemsContentState extends State<_ItemsContent> {
         {
           "productId": productId,
           "code": code,
-          "qty": FieldValue.increment(quantity),
+          "qty": FieldValue.increment(quantityToAdd),
           "folderPathNames": folderPathNames,
           "addedAt": FieldValue.serverTimestamp(),
           "year": year,
           "isTshirt": isTshirt,
           "itemType": normalizedItemType,
-          if (usesSizeStock) "size": chosenSize,
+          if (usesSizeStock && !hasBoxPackaging) "size": chosenSize,
+          if (hasBoxPackaging) ...{
+            "packageCount": FieldValue.increment(quantity),
+            "unitsPerPackage": unitsPerPackage,
+            "packageName": (packaging["name"] ?? "Box").toString(),
+            if (packageSizeComposition.isNotEmpty)
+              "packageComposition": packageSizeComposition,
+          },
         },
         SetOptions(merge: true),
       );
@@ -2497,6 +2584,7 @@ class _ItemsContentState extends State<_ItemsContent> {
                     quantity: quantity,
                     itemType: (data["itemType"] ?? "").toString(),
                     isTshirt: (data["isTshirt"] ?? false) == true,
+                    itemData: data,
                     size: size,
                   );
                 },
@@ -2762,6 +2850,22 @@ class _ItemCardState extends State<_ItemCard> {
   bool get isShoes => itemType == "shoes";
   bool get usesSizeStock => isTshirt || isShoes;
 
+  Map<String, dynamic> get packaging =>
+      _mapFrom(widget.itemData["packaging"]);
+
+  int get unitsPerPackage =>
+      _numToInt(packaging["unitsPerPackage"]);
+
+  bool get hasBoxPackaging => unitsPerPackage > 0;
+
+  Map<String, int> get packageSizeComposition {
+    final raw = _mapFrom(packaging["sizeComposition"]);
+    return <String, int>{
+      for (final entry in raw.entries)
+        entry.key.toString(): _numToInt(entry.value),
+    }..removeWhere((key, value) => key.trim().isEmpty || value <= 0);
+  }
+
   String get code => (widget.itemData["code"] ?? "").toString();
   String get imageUrl => (widget.itemData["imageUrl"] ?? "").toString().trim();
   int get _currentYear => DateTime.now().year;
@@ -2910,6 +3014,39 @@ class _ItemCardState extends State<_ItemCard> {
     return 0;
   }
 
+  int _getAvailableBoxCount({
+    required Map<String, dynamic> productData,
+    required Map<String, dynamic>? yearData,
+  }) {
+    if (unitsPerPackage <= 0) return 0;
+
+    if (!usesSizeStock) {
+      final stock = _getAvailableStock(
+        productData: productData,
+        yearData: yearData,
+        selectedSize: "",
+      );
+      return stock ~/ unitsPerPackage;
+    }
+
+    final composition = packageSizeComposition;
+    if (composition.isEmpty) return 0;
+
+    int? possibleBoxes;
+    for (final entry in composition.entries) {
+      final available = _getAvailableStock(
+        productData: productData,
+        yearData: yearData,
+        selectedSize: entry.key,
+      );
+      final boxesForSize = available ~/ entry.value;
+      possibleBoxes = possibleBoxes == null
+          ? boxesForSize
+          : (boxesForSize < possibleBoxes ? boxesForSize : possibleBoxes);
+    }
+    return possibleBoxes ?? 0;
+  }
+
   void _triggerAddedTick() {
     _tickTimer?.cancel();
 
@@ -2924,14 +3061,14 @@ class _ItemCardState extends State<_ItemCard> {
 
   Future<void> _handleAdd() async {
     if (qty <= 0 || isSubmitting || !widget.canCreateOrders) return;
-    if (usesSizeStock && selectedSize.trim().isEmpty) return;
+    if (usesSizeStock && !hasBoxPackaging && selectedSize.trim().isEmpty) return;
 
     setState(() => isSubmitting = true);
 
     try {
       final added = await widget.onAdd(
         quantity: qty,
-        size: usesSizeStock ? selectedSize : null,
+        size: usesSizeStock && !hasBoxPackaging ? selectedSize : null,
       );
 
       if (!mounted) return;
@@ -2974,27 +3111,55 @@ class _ItemCardState extends State<_ItemCard> {
           mainAxisAlignment: MainAxisAlignment.center,
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            IconButton(
-              icon: const Icon(Icons.remove_circle_outline),
-              onPressed: canDecrease
-                  ? () {
-                setState(() => qty -= 1);
-              }
-                  : null,
+            SizedBox(
+              width: 34,
+              height: 34,
+              child: IconButton(
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(
+                  width: 34,
+                  height: 34,
+                ),
+                visualDensity: VisualDensity.compact,
+                iconSize: 21,
+                icon: const Icon(Icons.remove_circle_outline),
+                onPressed: canDecrease
+                    ? () {
+                  setState(() => qty -= 1);
+                }
+                    : null,
+              ),
             ),
-            Text(
-              qty.toString(),
-              style: const TextStyle(fontSize: 18),
+            SizedBox(
+              width: 24,
+              child: Text(
+                qty.toString(),
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                softWrap: false,
+                style: const TextStyle(fontSize: 18),
+              ),
             ),
-            IconButton(
-              icon: const Icon(Icons.add_circle_outline),
-              onPressed: canIncrease
-                  ? () {
-                setState(() => qty += 1);
-              }
-                  : null,
+            SizedBox(
+              width: 34,
+              height: 34,
+              child: IconButton(
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(
+                  width: 34,
+                  height: 34,
+                ),
+                visualDensity: VisualDensity.compact,
+                iconSize: 21,
+                icon: const Icon(Icons.add_circle_outline),
+                onPressed: canIncrease
+                    ? () {
+                  setState(() => qty += 1);
+                }
+                    : null,
+              ),
             ),
-            if (usesSizeStock && cleanSizeOptions.isNotEmpty) ...[
+            if (!hasBoxPackaging && usesSizeStock && cleanSizeOptions.isNotEmpty) ...[
               const SizedBox(width: 6),
               Padding(
                 padding: const EdgeInsets.only(top: 9),
@@ -3042,7 +3207,9 @@ class _ItemCardState extends State<_ItemCard> {
         Padding(
           padding: const EdgeInsets.only(bottom: 4),
           child: Text(
-            "Available: $maxQty",
+            hasBoxPackaging
+                ? "Available: $maxQty ${maxQty == 1 ? 'box' : 'boxes'} / $unitsPerPackage"
+                : "Available: $maxQty",
             style: TextStyle(
               fontSize: 12,
               color: Colors.grey.shade700,
@@ -3190,13 +3357,21 @@ class _ItemCardState extends State<_ItemCard> {
                     final sizeOptions = _dedupeSizeOptions(
                       _availableSizeOptions(yearData: yearData),
                     );
-                    _ensureSelectedSizeIsValid(sizeOptions);
+                    if (!hasBoxPackaging) {
+                      _ensureSelectedSizeIsValid(sizeOptions);
+                    }
 
-                    final maxQty = _getAvailableStock(
+                    final availableStock = _getAvailableStock(
                       productData: widget.itemData,
                       yearData: yearData,
                       selectedSize: selectedSize,
                     );
+                    final maxQty = hasBoxPackaging
+                        ? _getAvailableBoxCount(
+                      productData: widget.itemData,
+                      yearData: yearData,
+                    )
+                        : availableStock;
 
                     return _buildQtyControls(
                       maxQty: maxQty < 0 ? 0 : maxQty,

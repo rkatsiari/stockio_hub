@@ -38,6 +38,26 @@ class _StockHistoryScreenState extends State<StockHistoryScreen> {
     return t;
   }
 
+  int _toInt(dynamic value) {
+    if (value is num) return value.toInt();
+    return int.tryParse((value ?? "").toString()) ?? 0;
+  }
+
+  String _pluralPackageName(String name, int count) {
+    final clean = name.trim().isEmpty ? "Box" : name.trim();
+    if (count == 1) return clean;
+    switch (clean.toLowerCase()) {
+      case "box":
+        return "Boxes";
+      case "package":
+        return "Packages";
+      case "case":
+        return "Cases";
+      default:
+        return clean.endsWith("s") ? clean : "${clean}s";
+    }
+  }
+
   bool _matchesFilter(Map<String, dynamic> m) {
     if (_filter == "all") return true;
     final type = _normalizeType(m["type"]);
@@ -290,6 +310,17 @@ class _StockHistoryScreenState extends State<StockHistoryScreen> {
     final delta =
     (deltaRaw is num) ? deltaRaw.toInt() : int.tryParse("$deltaRaw") ?? 0;
 
+    // Box metadata exists only on movements created through boxed Add Stock.
+    // Older and non-boxed movement records continue to display as before.
+    final packageDelta = _toInt(m["packageDelta"]);
+    final unitsPerPackage = _toInt(m["unitsPerPackage"]);
+    final packageName = (m["packageName"] ?? "Box").toString().trim();
+    final hasPackageInfo = packageDelta > 0 && unitsPerPackage > 0;
+    final packageLine = hasPackageInfo
+        ? "${packageDelta} ${_pluralPackageName(packageName, packageDelta)}"
+        " • $unitsPerPackage units per ${packageName.isEmpty ? "box" : packageName.toLowerCase()}"
+        : "";
+
     final Map<String, dynamic> sizeDeltaRaw =
         (m["sizeDelta"] as Map?)?.cast<String, dynamic>() ?? {};
 
@@ -397,6 +428,17 @@ class _StockHistoryScreenState extends State<StockHistoryScreen> {
                       color: Colors.grey.shade700,
                     ),
                   ),
+                  if (hasPackageInfo) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      packageLine,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.blueGrey.shade800,
+                      ),
+                    ),
+                  ],
                   if (sizesLine.isNotEmpty) ...[
                     const SizedBox(height: 6),
                     Text(
@@ -422,7 +464,8 @@ class _StockHistoryScreenState extends State<StockHistoryScreen> {
             ),
             const SizedBox(width: 10),
             Text(
-              "$sign$delta",
+              hasPackageInfo ? "$sign$delta units" : "$sign$delta",
+              textAlign: TextAlign.end,
               style: TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.bold,
