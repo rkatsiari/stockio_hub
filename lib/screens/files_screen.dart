@@ -136,32 +136,49 @@ class _FilesScreenState extends State<FilesScreen> {
       return const _FilesBootstrapState.signedOut();
     }
 
-    final tenantContext = TenantContextService(); //create tenant content service
+    final tenantContext = TenantContextService();
 
-    try { //try to get user profile from cache memory only
-      Map<String, dynamic>? profile =
-      await tenantContext.tryGetCurrentUserProfileCacheOnly();
+    try {
+      Map<String, dynamic>? profile;
+      String tenantId = "";
 
-      //if profile not found in cache then load normally
-      profile ??= await tenantContext.tryGetCurrentUserProfile();
+      // Fetch the latest profile and retry if tenant assignment
+      // has not finished yet.
+      for (int attempt = 0; attempt < 4; attempt++) {
+        // Server-first, with the existing cache fallback.
+        profile = await tenantContext.tryGetCurrentUserProfile();
 
-      //if profile does not exist
+        // If server retrieval failed, try the local cache.
+        profile ??=
+        await tenantContext.tryGetCurrentUserProfileCacheOnly();
+
+        tenantId = (profile?["tenantId"] ?? "").toString().trim();
+
+        if (tenantId.isNotEmpty) {
+          break;
+        }
+
+        // Allow asynchronous tenant assignment to finish.
+        if (attempt < 3) {
+          await Future.delayed(const Duration(milliseconds: 400));
+        }
+      }
+
       if (profile == null) {
         return const _FilesBootstrapState.error(
           message: "Failed to load your profile.",
         );
       }
 
-      //extract tenantId and role
-      final tenantId = (profile["tenantId"] ?? "").toString().trim();
-      final role = (profile["role"] ?? "staff").toString().trim(); //default to staff if no role available
-
       if (tenantId.isEmpty) {
         return const _FilesBootstrapState.missingTenant();
       }
 
+      final role = (profile["role"] ?? "staff").toString().trim();
+
       final isAdmin = role == "admin";
       final isStorageManager = role == "storage_manager";
+
       final visibleFolderIds = (isAdmin || isStorageManager)
           ? null
           : await _loadVisibleFolderIdsForCurrentUser(
