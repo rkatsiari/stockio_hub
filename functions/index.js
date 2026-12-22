@@ -1364,3 +1364,118 @@ exports.registerCompany = functions
       );
     }
   });
+
+// ============================================================
+// DELETE OWN ACCOUNT
+// ============================================================
+
+exports.deleteOwnAccount = functions
+  .region("us-central1")
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError(
+          "unauthenticated",
+          "You must be logged in to delete your account."
+        );
+      }
+
+      // Always use the authenticated user's UID.
+      const uid = context.auth.uid;
+
+      const rootUserRef = db.collection("users").doc(uid);
+      const rootUserSnap = await rootUserRef.get();
+
+      if (!rootUserSnap.exists) {
+        throw new functions.https.HttpsError(
+          "not-found",
+          "Your user profile could not be found."
+        );
+      }
+
+      const rootUserData = rootUserSnap.data() || {};
+      const tenantId = normalizeString(rootUserData.tenantId);
+
+      if (!tenantId) {
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "Your account is not assigned to a company."
+        );
+      }
+
+      const tenantRef = db.collection("tenants").doc(tenantId);
+      const tenantUserRef = tenantRef.collection("users").doc(uid);
+
+      const [tenantSnap, tenantUserSnap] = await Promise.all([
+        tenantRef.get(),
+        tenantUserRef.get(),
+      ]);
+
+      if (!tenantSnap.exists || !tenantUserSnap.exists) {
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "Your company profile could not be verified."
+        );
+      }
+
+      const tenantUserData = tenantUserSnap.data() || {};
+      const role = normalizeRole(tenantUserData.role || rootUserData.role);
+
+      if (
+        normalizeString(tenantUserData.tenantId || tenantId) !== tenantId
+      ) {
+        throw new functions.https.HttpsError(
+          "permission-denied",
+          "Your company profile does not match your account."
+        );
+      }
+
+      // Protect the company from losing its owner or its final admin.
+      const tenantData = tenantSnap.data() || {};
+      const ownerUid = normalizeString(tenantData.ownerUid);
+
+      if (role === "admin" || ownerUid === uid) {
+        const adminsSnap = await tenantRef
+          .collection("users")
+          .where("role", "==", "admin")
+          .get();
+
+        if (ownerUid === uid || adminsSnap.size <= 1) {
+          throw new functions.https.HttpsError(
+            "failed-precondition",
+            "Transfer company ownership to another company user first, or use the company deletion process."
+          );
+        }
+      }
+
+      // Delete the Firebase Authentication account.
+      await admin.auth().deleteUser(uid);
+
+      // Delete only the two user-profile documents.
+      // All company business records remain untouched.
+      const batch = db.batch();
+      batch.delete(rootUserRef);
+      batch.delete(tenantUserRef);
+      await batch.commit();
+
+      console.log(
+        `User ${uid} deleted their own account from tenant ${tenantId}.`
+      );
+
+      return {
+        ok: true,
+        message: "Your account has been deleted.",
+      };
+    } catch (err) {
+      console.error("deleteOwnAccount failed:", err);
+
+      if (err instanceof functions.https.HttpsError) {
+        throw err;
+      }
+
+      throw new functions.https.HttpsError(
+        "internal",
+        "Unable to delete your account. Please try again."
+      );
+    }
+  });

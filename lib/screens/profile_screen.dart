@@ -1,7 +1,8 @@
-//profile screen
+
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
@@ -26,7 +27,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   User? _currentUser;
   Future<_ProfileBootstrapState>? _bootstrapFuture;
+
   bool _isLoggingOut = false;
+  bool _isDeletingAccount = false;
+
+  bool get _isBusy => _isLoggingOut || _isDeletingAccount;
 
   @override
   void initState() {
@@ -96,6 +101,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           .doc(user.uid);
 
       Map<String, dynamic>? tenantUserData;
+
       try {
         final cached =
         await tenantUserRef.get(const GetOptions(source: Source.cache));
@@ -141,7 +147,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> logout() async {
-    if (_isLoggingOut) return;
+    if (_isBusy) return;
 
     FocusManager.instance.primaryFocus?.unfocus();
 
@@ -164,6 +170,259 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  Future<bool> _showDeleteConfirmation() async {
+    final result = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text("Delete Account?"),
+        content: const SingleChildScrollView(
+          child: Text(
+            "This action is permanent.\n\n"
+                "Your Firebase login account and your two user profile records "
+                "will be deleted.\n\n"
+                "Your company's business data will NOT be deleted. "
+                "Products, orders, stock records, movement history, reports "
+                "and other company records will remain.\n\n"
+                "You will no longer be able to sign in using this account.\n\n"
+                "Are you sure you want to permanently delete your account?",
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text("Cancel"),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            child: const Text("Delete Account"),
+          ),
+        ],
+      ),
+    );
+
+    return result ?? false;
+  }
+
+  Future<String?> _askForPassword() async {
+    final controller = TextEditingController();
+    final focusNode = FocusNode();
+
+    void closeDialog(
+        BuildContext dialogContext, {
+          String? password,
+        }) {
+      focusNode.unfocus();
+      FocusManager.instance.primaryFocus?.unfocus();
+      Navigator.of(dialogContext, rootNavigator: true).pop(password);
+    }
+
+    final result = await showDialog<String>(
+      context: context,
+      useRootNavigator: true,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text("Verify Your Identity"),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              "Enter your current password to confirm your identity "
+                  "before deleting your account.",
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: controller,
+              focusNode: focusNode,
+              obscureText: true,
+              autofocus: false,
+              autocorrect: false,
+              enableSuggestions: false,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (password) {
+                if (password.isEmpty) return;
+                closeDialog(dialogContext, password: password);
+              },
+              decoration: const InputDecoration(
+                labelText: "Current password",
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => closeDialog(dialogContext),
+            child: const Text("Cancel"),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () {
+              final password = controller.text;
+              if (password.isEmpty) return;
+              closeDialog(dialogContext, password: password);
+            },
+            child: const Text("Continue"),
+          ),
+        ],
+      ),
+    );
+
+    // Allow the dialog transition and keyboard/focus teardown to complete
+    // before disposing the objects used by the dialog's TextField.
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    focusNode.dispose();
+    controller.dispose();
+
+    return result;
+  }
+
+  String _deleteErrorMessage(FirebaseFunctionsException error) {
+    switch (error.code) {
+      case "failed-precondition":
+        return error.message ??
+            "Your account cannot be deleted yet. If you are the company "
+                "owner or the final administrator, transfer ownership "
+                "or use the company deletion process first.";
+      case "unauthenticated":
+        return "Your session has expired. Please sign in again.";
+      case "permission-denied":
+        return error.message ?? "You are not authorised to perform this action.";
+      case "not-found":
+        return error.message ?? "Your user profile could not be found.";
+      case "unavailable":
+        return "The service is temporarily unavailable. Please try again.";
+      default:
+        return error.message ??
+            "Unable to delete your account. Please try again.";
+    }
+  }
+
+  Future<void> deleteAccount() async {
+    if (_isBusy) return;
+
+    final user = FirebaseAuth.instance.currentUser;
+
+    if (user == null) {
+      _showDeleteError("You must be signed in to delete your account.");
+      return;
+    }
+
+    // This implementation supports the email/password sign-in method.
+    final hasPasswordProvider = user.providerData.any(
+          (provider) => provider.providerId == "password",
+    );
+
+    if (!hasPasswordProvider || user.email == null || user.email!.isEmpty) {
+      _showDeleteError(
+        "This account does not appear to use email and password sign-in. "
+            "Please contact support for assistance.",
+      );
+      return;
+    }
+
+    final confirmed = await _showDeleteConfirmation();
+
+    if (!confirmed || !mounted) return;
+
+    final password = await _askForPassword();
+
+    if (password == null || password.isEmpty || !mounted) return;
+
+    FocusManager.instance.primaryFocus?.unfocus();
+
+    setState(() => _isDeletingAccount = true);
+
+    try {
+      // Reauthenticate the current user before performing this sensitive action.
+      final credential = EmailAuthProvider.credential(
+        email: user.email!,
+        password: password,
+      );
+
+      await user.reauthenticateWithCredential(credential);
+
+      if (!mounted) return;
+
+      // Call the deployed Cloud Function.
+      final callable = FirebaseFunctions.instanceFor(
+        region: "us-central1",
+      ).httpsCallable("deleteOwnAccount");
+
+      await callable.call();
+
+      // The Cloud Function has deleted the Firebase Authentication account
+      // and the two user-profile documents.
+      await FirebaseAuth.instance.signOut();
+
+      if (!mounted) return;
+
+      await Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+            (route) => false,
+      );
+    } on FirebaseAuthException catch (error) {
+      if (!mounted) return;
+
+      setState(() => _isDeletingAccount = false);
+
+      String message;
+
+      switch (error.code) {
+        case "wrong-password":
+        case "invalid-credential":
+          message = "The password you entered is incorrect.";
+          break;
+        case "requires-recent-login":
+          message = "Please sign in again before deleting your account.";
+          break;
+        case "network-request-failed":
+          message = "No internet connection. Please try again.";
+          break;
+        default:
+          message = error.message ?? "Identity verification failed.";
+      }
+
+      _showDeleteError(message);
+    } on FirebaseFunctionsException catch (error) {
+      if (!mounted) return;
+
+      setState(() => _isDeletingAccount = false);
+      _showDeleteError(_deleteErrorMessage(error));
+    } catch (error) {
+      if (!mounted) return;
+
+      setState(() => _isDeletingAccount = false);
+      _showDeleteError(
+        "Unable to delete your account. Check your internet connection "
+            "and try again.",
+      );
+    }
+  }
+
+  void _showDeleteError(String message) {
+    if (!mounted) return;
+
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text("Account Deletion"),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text("OK"),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _actionTile({
     required String title,
     required VoidCallback onTap,
@@ -182,7 +441,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(radius),
       ),
-      onTap: _isLoggingOut
+      onTap: _isBusy
           ? null
           : () {
         FocusManager.instance.primaryFocus?.unfocus();
@@ -416,7 +675,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     SizedBox(height: sectionGap),
                   ],
                   ElevatedButton(
-                    onPressed: _isLoggingOut ? null : logout,
+                    onPressed: _isBusy ? null : logout,
                     style: ElevatedButton.styleFrom(
                       backgroundColor: Colors.red,
                       minimumSize: const Size(double.infinity, 50),
@@ -440,6 +699,33 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     )
                         : const Text("LOG OUT"),
                   ),
+                  const SizedBox(height: 14),
+                  OutlinedButton(
+                    onPressed: _isBusy ? null : deleteAccount,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.red,
+                      side: const BorderSide(color: Colors.red),
+                      minimumSize: const Size(double.infinity, 50),
+                      padding: EdgeInsets.symmetric(
+                        vertical: isTablet ? 16 : 14,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          isTablet ? 14 : 12,
+                        ),
+                      ),
+                    ),
+                    child: _isDeletingAccount
+                        ? const SizedBox(
+                      height: 22,
+                      width: 22,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: Colors.red,
+                      ),
+                    )
+                        : const Text("Delete Account"),
+                  ),
                 ],
               ),
             ),
@@ -456,7 +742,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     return FutureBuilder<_ProfileBootstrapState>(
       future: future,
       builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done && !_isLoggingOut) {
+        if (snapshot.connectionState != ConnectionState.done && !_isBusy) {
           return _buildLoadingScaffold();
         }
 
@@ -464,14 +750,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
             const _ProfileBootstrapState.error(
               message: "Unable to load profile.",
             );
-
-        if (_isLoggingOut) {
-          return _buildMessageScaffold(
-            icon: Icons.logout,
-            title: "Signing out",
-            message: "Please wait...",
-          );
-        }
 
         if (state.isSignedOut) {
           return _buildMessageScaffold(
@@ -506,8 +784,46 @@ class _ProfileScreenState extends State<ProfileScreen> {
           );
         }
 
-        return _buildScaffoldShell(
-          body: _buildProfileBody(state),
+        return Stack(
+          children: [
+            _buildScaffoldShell(
+              body: _buildProfileBody(state),
+            ),
+            if (_isBusy)
+              Positioned.fill(
+                child: AbsorbPointer(
+                  absorbing: true,
+                  child: Container(
+                    color: Colors.black.withOpacity(0.35),
+                    child: Center(
+                      child: Card(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 28,
+                            vertical: 22,
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const CircularProgressIndicator(),
+                              const SizedBox(height: 16),
+                              Text(
+                                _isDeletingAccount
+                                    ? "Deleting account..."
+                                    : "Signing out...",
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
         );
       },
     );
