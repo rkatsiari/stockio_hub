@@ -1144,3 +1144,223 @@ exports.onProductStockChangeMoveFolder = functions
 
     return null;
   });
+// ============================================================
+// REGISTER COMPANY AND CREATE FIRST ADMIN
+// ============================================================
+exports.registerCompany = functions
+  .region("us-central1")
+  .https.onCall(async (data, context) => {
+    let createdUid = null;
+    let createdTenantId = null;
+
+    try {
+      const companyName = normalizeString(data?.companyName);
+      const name = normalizeString(data?.name);
+      const email = normalizeEmail(data?.email);
+      const password = String(data?.password || "");
+
+      if (!companyName || !name || !email) {
+        throw new functions.https.HttpsError(
+          "invalid-argument",
+          "Company name, administrator name and email are required."
+        );
+      }
+
+      if (companyName.length > 150 || name.length > 100) {
+        throw new functions.https.HttpsError(
+          "invalid-argument",
+          "Company name or administrator name is too long."
+        );
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new functions.https.HttpsError(
+          "invalid-argument",
+          "Please enter a valid email address."
+        );
+      }
+
+      validatePassword(password);
+
+      // Generate tenant ID using the existing Flutter rules.
+      const tenantId = companyName
+        .trim()
+        .toLowerCase()
+        .replace(/&/g, "and")
+        .replace(/[^\w\s-]/g, "")
+        .replace(/\s+/g, "_")
+        .replace(/_+/g, "_")
+        .replace(/^_+|_+$/g, "");
+
+      if (!tenantId) {
+        throw new functions.https.HttpsError(
+          "invalid-argument",
+          "Please enter a valid company name."
+        );
+      }
+
+      createdTenantId = tenantId;
+
+      // Create the first administrator account.
+      const userRecord = await admin.auth().createUser({
+        email,
+        password,
+        displayName: name,
+      });
+
+      createdUid = userRecord.uid;
+
+      const now = admin.firestore.FieldValue.serverTimestamp();
+
+      // Create the company and both administrator profiles atomically.
+      await db.runTransaction(async (transaction) => {
+        const tenantRef = db.collection("tenants").doc(tenantId);
+        const globalUserRef = db.collection("users").doc(createdUid);
+        const tenantUserRef = tenantRef
+          .collection("users")
+          .doc(createdUid);
+
+        const tenantSnap = await transaction.get(tenantRef);
+
+        if (tenantSnap.exists) {
+          throw new functions.https.HttpsError(
+            "already-exists",
+            "A company with this name already exists. Please use a different company name."
+          );
+        }
+
+        transaction.create(tenantRef, {
+          name: companyName,
+          ownerUid: createdUid,
+          isActive: true,
+          created_at: now,
+        });
+
+        transaction.create(globalUserRef, {
+          name,
+          email,
+          role: "admin",
+          tenantId,
+          isActive: true,
+          created_at: now,
+        });
+
+        transaction.create(tenantUserRef, {
+          uid: createdUid,
+          name,
+          email,
+          role: "admin",
+          tenantId,
+          isActive: true,
+          created_at: now,
+        });
+      });
+
+      console.log(
+        `Registered company ${tenantId} with first admin ${createdUid}`
+      );
+
+      return {
+        ok: true,
+        uid: createdUid,
+        tenantId,
+      };
+    } catch (err) {
+      console.error("registerCompany failed", err);
+
+      // Verify whether Firestore committed before cleaning up the Auth account.
+      if (createdUid && createdTenantId) {
+        let verificationCompleted = false;
+
+        try {
+          const tenantRef = db.collection("tenants").doc(createdTenantId);
+          const globalUserRef = db.collection("users").doc(createdUid);
+          const tenantUserRef = tenantRef
+            .collection("users")
+            .doc(createdUid);
+
+          const [tenantSnap, globalUserSnap, tenantUserSnap] =
+            await Promise.all([
+              tenantRef.get(),
+              globalUserRef.get(),
+              tenantUserRef.get(),
+            ]);
+
+          verificationCompleted = true;
+
+          const tenantData = tenantSnap.data() || {};
+          const globalUserData = globalUserSnap.data() || {};
+          const tenantUserData = tenantUserSnap.data() || {};
+
+          const registrationCommitted =
+            tenantSnap.exists &&
+            globalUserSnap.exists &&
+            tenantUserSnap.exists &&
+            tenantData.ownerUid === createdUid &&
+            globalUserData.tenantId === createdTenantId &&
+            globalUserData.role === "admin" &&
+            tenantUserData.uid === createdUid &&
+            tenantUserData.tenantId === createdTenantId &&
+            tenantUserData.role === "admin";
+
+          if (registrationCommitted) {
+            console.log(
+              `Verified completed registration for ${createdTenantId}`
+            );
+
+            return {
+              ok: true,
+              uid: createdUid,
+              tenantId: createdTenantId,
+            };
+          }
+        } catch (verificationError) {
+          console.error(
+            "Could not verify registration after failure; preserving Auth account:",
+            verificationError
+          );
+        }
+
+        // Delete only when verification completed and registration did not commit.
+        if (verificationCompleted) {
+          try {
+            await admin.auth().deleteUser(createdUid);
+          } catch (cleanupError) {
+            console.error(
+              "Failed to clean up registration Auth account:",
+              cleanupError
+            );
+          }
+        } else {
+          console.error(
+            "Skipping Auth cleanup because registration status could not be verified."
+          );
+        }
+      }
+
+      if (err instanceof functions.https.HttpsError) {
+        throw err;
+      }
+
+      const code = err?.code || "";
+
+      if (code === "auth/email-already-exists") {
+        throw new functions.https.HttpsError(
+          "already-exists",
+          "Email already in use."
+        );
+      }
+
+      if (code === "auth/invalid-password") {
+        throw new functions.https.HttpsError(
+          "invalid-argument",
+          "Password does not meet the required policy."
+        );
+      }
+
+      throw new functions.https.HttpsError(
+        "internal",
+        "Unexpected error while registering company."
+      );
+    }
+  });

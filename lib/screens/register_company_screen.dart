@@ -2,7 +2,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -157,7 +157,7 @@ class _RegisterCompanyScreenState extends State<RegisterCompanyScreen> {
 
     setState(() => isLoading = true);
 
-    UserCredential? cred;
+    bool registrationCompleted = false;
 
     try {
       final hasInternet = await _hasInternetConnection();
@@ -170,119 +170,77 @@ class _RegisterCompanyScreenState extends State<RegisterCompanyScreen> {
         return;
       }
 
-      final fs = FirebaseFirestore.instance;
-      final auth = FirebaseAuth.instance;
-
-      //generate tenantId
       final tenantId = _slugifyTenantId(companyName);
 
       if (tenantId.isEmpty) {
         throw Exception("Please enter a valid company name.");
       }
 
-      //check if comany name already exist
-      final tenantRef = fs.collection("tenants").doc(tenantId);
-      final tenantSnap = await tenantRef.get();
+      // Register the company securely through the Cloud Function.
+      final callable = FirebaseFunctions.instanceFor(
+        region: "us-central1",
+      ).httpsCallable("registerCompany");
 
-      if (tenantSnap.exists) {
-        throw Exception(
-          "A company with this name already exists. Please use a different company name.",
-        );
+      final result = await callable.call({
+        "companyName": companyName,
+        "name": name,
+        "email": email,
+        "password": password,
+      });
+
+      final response = Map<String, dynamic>.from(result.data as Map);
+
+      if (response["ok"] != true || response["uid"] == null) {
+        throw Exception("Failed to register company.");
       }
 
-      //create firebase auth account
-      cred = await auth.createUserWithEmailAndPassword(
+      registrationCompleted = true;
+
+      // Sign in the administrator created by the Cloud Function.
+      await FirebaseAuth.instance.signInWithEmailAndPassword(
         email: email,
         password: password,
       );
 
-      //confirm user exist
-      final user = cred.user;
-      if (user == null) {
-        throw Exception("Failed to create account.");
-      }
-
-      final uid = user.uid;
-
-      final globalUserRef = fs.collection("users").doc(uid);
-      final tenantUserRef = tenantRef.collection("users").doc(uid);
-
-      final batch = fs.batch();
-
-      batch.set(
-        tenantRef,
-        {
-          "name": companyName,
-          "ownerUid": uid,
-          "isActive": true,
-          "created_at": FieldValue.serverTimestamp(),
-        },
-        SetOptions(merge: true),
-      );
-
-      batch.set(globalUserRef, {
-        "name": name,
-        "email": email,
-        "role": "admin",
-        "tenantId": tenantId,
-        "isActive": true,
-        "created_at": FieldValue.serverTimestamp(),
-      });
-
-      batch.set(tenantUserRef, {
-        "uid": uid,
-        "name": name,
-        "email": email,
-        "role": "admin",
-        "tenantId": tenantId,
-        "isActive": true,
-        "created_at": FieldValue.serverTimestamp(),
-      });
-
-      await batch.commit();
+      if (!mounted) return;
 
       _toast("Company registered successfully", false);
+      Navigator.of(context).pop();
+    } on FirebaseFunctionsException catch (e) {
+      if (!mounted) return;
 
-      if (mounted) {
-        Navigator.of(context).pop();
+      if (_isNetworkError(e) ||
+          e.code == "unavailable" ||
+          e.code == "deadline-exceeded") {
+        _toast("No internet connection. Please try again.", true);
+        return;
       }
+
+      _toast(
+        e.message?.trim().isNotEmpty == true
+            ? e.message!.trim()
+            : "Unable to register company. Please try again.",
+        true,
+      );
     } on FirebaseAuthException catch (e) {
+      if (!mounted) return;
+
+      if (registrationCompleted) {
+        _toast(
+          "Company registered successfully, but automatic sign-in failed. Please sign in with your new account.",
+          true,
+        );
+        return;
+      }
+
       if (_isNetworkError(e)) {
         _toast("No internet connection. Please try again.", true);
         return;
       }
 
       _toast(e.message ?? "Authentication error", true);
-    } on FirebaseException catch (e) {
-      try {
-        await cred?.user?.delete();
-      } catch (_) {
-        try {
-          await FirebaseAuth.instance.signOut();
-        } catch (_) {}
-      }
-
-      if (_isNetworkError(e)) {
-        _toast("No internet connection. Please try again.", true);
-        return;
-      }
-
-      String message = "Database error";
-      if (e.code == "permission-denied") {
-        message = "You do not have permission to register this company.";
-      } else if ((e.message ?? "").trim().isNotEmpty) {
-        message = e.message!.trim();
-      }
-
-      _toast(message, true);
     } catch (e) {
-      try {
-        await cred?.user?.delete();
-      } catch (_) {
-        try {
-          await FirebaseAuth.instance.signOut();
-        } catch (_) {}
-      }
+      if (!mounted) return;
 
       if (_isNetworkError(e)) {
         _toast("No internet connection. Please try again.", true);
